@@ -651,7 +651,8 @@ struct ComposerResult {
           transientLocationAssignments(transientLocationAssignments),
           transientEdgeAssignments(transientEdgeAssignments),
           illegalFragment(illegalFragment),
-          numberOfNondeterminismVariables(numberOfNondeterminismVariables) {
+          numberOfNondeterminismVariables(numberOfNondeterminismVariables),
+          rowSumsZeroOrOne(false) {
         // Intentionally left empty.
     }
 
@@ -660,6 +661,9 @@ struct ComposerResult {
     std::map<storm::expressions::Variable, storm::dd::Add<Type, ValueType>> transientEdgeAssignments;
     storm::dd::Bdd<Type> illegalFragment;
     uint64_t numberOfNondeterminismVariables;
+
+    // Whether the composition has shown that the transitions sum to zero or one in every state. This is only established for DTMCs.
+    bool rowSumsZeroOrOne;
 };
 
 // A class that is responsible for performing the actual composition. This
@@ -875,7 +879,8 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
               localNondeterminismVariables(localNondeterminismVariables),
               variableToWritingFragment(variableToWritingFragment),
               illegalFragment(illegalFragment),
-              inputEnabled(false) {
+              inputEnabled(false),
+              rowSumsZeroOrOne(false) {
             // Intentionally left empty.
         }
 
@@ -892,7 +897,10 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
         }
 
         ActionDd multiplyTransitions(storm::dd::Add<Type, ValueType> const& factor) const {
-            return ActionDd(guard, transitions * factor, transientEdgeAssignments, localNondeterminismVariables, variableToWritingFragment, illegalFragment);
+            ActionDd result(guard, transitions * factor, transientEdgeAssignments, localNondeterminismVariables, variableToWritingFragment, illegalFragment);
+            // The factor is the identity of other automata, which does not change the row sums.
+            result.rowSumsZeroOrOne = rowSumsZeroOrOne;
+            return result;
         }
 
         ActionDd add(ActionDd const& other) const {
@@ -975,6 +983,10 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
 
         // A flag storing whether this action is input-enabled.
         bool inputEnabled;
+
+        // Whether the transitions are known to sum to zero or one in every state once the missing identities of the global
+        // variables are added, and to zero in every state that does not satisfy the guard. This is only established for DTMCs.
+        bool rowSumsZeroOrOne;
     };
 
     struct ActionIdentification {
@@ -1078,15 +1090,17 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
         std::pair<uint64_t, uint64_t> localNondeterminismVariables;
     };
 
-    CombinedEdgesSystemComposer(storm::jani::Model const& model, storm::jani::CompositionInformation const& actionInformation,
+    CombinedEdgesSystemComposer(storm::Environment const& env, storm::jani::Model const& model, storm::jani::CompositionInformation const& actionInformation,
                                 CompositionVariables<Type, ValueType> const& variables, std::vector<storm::expressions::Variable> const& transientVariables,
                                 bool applyMaximumProgress)
         : SystemComposer<Type, ValueType>(model, variables, transientVariables),
+          env(env),
           actionInformation(actionInformation),
           applyMaximumProgress(applyMaximumProgress) {
         // Intentionally left empty.
     }
 
+    storm::Environment const& env;
     storm::jani::CompositionInformation const& actionInformation;
     bool applyMaximumProgress;
 
@@ -1441,10 +1455,18 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
             }
         }
 
+        // The row sums of the product are the products of the row sums of the participating actions, as these belong to different automata, unless
+        // two of them write the same global variable. We do not establish this for input-enabled actions.
+        bool rowSumsZeroOrOne = true;
+        uint64_t numberOfWrittenGlobalVariables = 0;
+
         storm::dd::Bdd<Type> newIllegalFragment = this->variables.manager->getBddZero();
         for (auto const& actionIndexPair : actions) {
             auto componentIndex = actionIndexPair.first;
             auto const& action = actionIndexPair.second.get();
+
+            rowSumsZeroOrOne = rowSumsZeroOrOne && action.rowSumsZeroOrOne && !action.isInputEnabled();
+            numberOfWrittenGlobalVariables += action.variableToWritingFragment.size();
 
             if (guardDisjunction) {
                 guardDisjunction.get() |= action.guard;
@@ -1530,8 +1552,10 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
             }
         }
 
-        return ActionDd(inputEnabledGuard, transitions * nonSynchronizingIdentity, transientEdgeAssignments,
+        ActionDd result(inputEnabledGuard, transitions * nonSynchronizingIdentity, transientEdgeAssignments,
                         std::make_pair(lowestNondeterminismVariable, highestNondeterminismVariable), globalVariableToWritingFragment, illegalFragment);
+        result.rowSumsZeroOrOne = rowSumsZeroOrOne && globalVariableToWritingFragment.size() == numberOfWrittenGlobalVariables;
+        return result;
     }
 
     ActionDd combineUnsynchronizedActions(ActionDd action1, ActionDd action2, storm::dd::Add<Type, ValueType> const& identity1,
@@ -1556,13 +1580,17 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
             auto actionIt = actions.begin();
             ActionDd result(*actionIt);
 
+            // The row sums of the sum of the transitions are zero or one if this holds for all actions and no two actions are enabled in the same state.
+            bool rowSumsZeroOrOne = std::all_of(actions.begin(), actions.end(), [](ActionDd const& action) { return action.rowSumsZeroOrOne; });
             for (++actionIt; actionIt != actions.end(); ++actionIt) {
+                rowSumsZeroOrOne = rowSumsZeroOrOne && (result.guard && actionIt->guard).isZero();
                 result = ActionDd(result.guard || actionIt->guard, result.transitions + actionIt->transitions,
                                   joinTransientAssignmentMaps(result.transientEdgeAssignments, actionIt->transientEdgeAssignments),
                                   std::make_pair<uint64_t, uint64_t>(0, 0),
                                   joinVariableWritingFragmentMaps(result.variableToWritingFragment, actionIt->variableToWritingFragment),
                                   result.illegalFragment || actionIt->illegalFragment);
             }
+            result.rowSumsZeroOrOne = rowSumsZeroOrOne;
             return result;
         } else if (this->model.getModelType() == storm::jani::ModelType::MDP || this->model.getModelType() == storm::jani::ModelType::LTS ||
                    this->model.getModelType() == storm::jani::ModelType::MA) {
@@ -2089,6 +2117,11 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
                 if (inputEnabled) {
                     actionDd.setIsInputEnabled();
                 }
+                // For DTMCs, we check whether the transitions of the action sum to zero or one in every state. If the composition preserves this, the
+                // transitions of the system do not have to be normalized.
+                if (this->model.getModelType() == storm::jani::ModelType::DTMC) {
+                    actionDd.rowSumsZeroOrOne = rowSumsAreZeroOrOne(actionDd);
+                }
                 if (applyMaximumProgress && isTopLevelAutomaton && !instantiation.isMarkovian()) {
                     nonMarkovianActionGuards |= actionDd.guard;
                 }
@@ -2123,6 +2156,23 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
         }
 
         return result;
+    }
+
+    /*!
+     * Checks whether the transitions of the given action of a single automaton sum to zero or one in every state once the missing identities of the
+     * global variables are added.
+     */
+    bool rowSumsAreZeroOrOne(ActionDd action) {
+        // We do not establish this if transient values are passed between assignment levels, as their successor variables are summed out later.
+        if (!this->variables.passedTransientColumnMetaVariables.empty()) {
+            return false;
+        }
+        addMissingGlobalVariableIdentities(action);
+        std::set<storm::expressions::Variable> columnMetaVariables;
+        std::set_intersection(action.transitions.getContainedMetaVariables().begin(), action.transitions.getContainedMetaVariables().end(),
+                              this->variables.columnMetaVariables.begin(), this->variables.columnMetaVariables.end(),
+                              std::inserter(columnMetaVariables, columnMetaVariables.begin()));
+        return storm::utility::dd::isZeroOrOne(action.transitions.sumAbstract(columnMetaVariables), env.modelTolerance());
     }
 
     void addMissingGlobalVariableIdentities(ActionDd& action) {
@@ -2216,18 +2266,26 @@ class CombinedEdgesSystemComposer : public SystemComposer<Type, ValueType> {
             storm::dd::Bdd<Type> illegalFragment = this->variables.manager->getBddZero();
             std::map<storm::expressions::Variable, storm::dd::Add<Type, ValueType>> transientEdgeAssignments;
             std::unordered_set<uint64_t> actionIndices;
+
+            // The row sums of the sum of the transitions are zero or one if this holds for all actions and no two actions are enabled in the same state.
+            bool rowSumsZeroOrOne = true;
+            storm::dd::Bdd<Type> enabledStates = this->variables.manager->getBddZero();
             for (auto& action : automaton.actions) {
                 STORM_LOG_THROW(actionIndices.find(action.first.actionIndex) == actionIndices.end(), storm::exceptions::WrongFormatException,
                                 "Duplication action " << actionInformation.getActionName(action.first.actionIndex) << ".");
                 actionIndices.insert(action.first.actionIndex);
                 illegalFragment |= action.second.illegalFragment;
+                rowSumsZeroOrOne = rowSumsZeroOrOne && action.second.rowSumsZeroOrOne && (enabledStates && action.second.guard).isZero();
+                enabledStates |= action.second.guard;
                 addMissingGlobalVariableIdentities(action.second);
                 addToTransientAssignmentMap(transientEdgeAssignments, action.second.transientEdgeAssignments);
                 result += action.second.transitions;
             }
             result = sumOutPassedTransientVariables(result);
 
-            return ComposerResult<Type, ValueType>(result, automaton.transientLocationAssignments, transientEdgeAssignments, illegalFragment, 0);
+            ComposerResult<Type, ValueType> composerResult(result, automaton.transientLocationAssignments, transientEdgeAssignments, illegalFragment, 0);
+            composerResult.rowSumsZeroOrOne = rowSumsZeroOrOne;
+            return composerResult;
         } else {
             STORM_LOG_THROW(false, storm::exceptions::WrongFormatException, "Model type '" << this->model.getModelType() << "' not supported.");
         }
@@ -2306,8 +2364,9 @@ storm::dd::Bdd<Type> postprocessSystem(storm::Environment const& env, storm::jan
                                        CompositionVariables<Type, ValueType> const& variables,
                                        typename DdJaniModelBuilder<Type, ValueType>::Options const& options,
                                        std::map<std::string, storm::expressions::Expression> const& labelsToExpressionMap) {
-    // For DTMCs, we normalize each row to 1 (to account for non-determinism).
-    if (model.getModelType() == storm::jani::ModelType::DTMC) {
+    // For DTMCs, we normalize each row to 1 (to account for non-determinism). If the composition has shown that every row sums to zero or one already,
+    // we neither compute the row sums nor normalize, as both would traverse the whole DD, unless the row sums are needed to scale rewards.
+    if (model.getModelType() == storm::jani::ModelType::DTMC && !(system.rowSumsZeroOrOne && system.transientEdgeAssignments.empty())) {
         storm::dd::Add<Type, ValueType> stateToNumberOfChoices = system.transitions.sumAbstract(variables.columnMetaVariables);
         // If every row sums to zero or one already, the division does not change the transitions and we skip it, as it would traverse the whole DD.
         if (!storm::utility::dd::isZeroOrOne(stateToNumberOfChoices, env.modelTolerance())) {
@@ -2526,7 +2585,7 @@ std::shared_ptr<storm::models::symbolic::Model<Type, ValueType>> buildInternal(s
 
     // Create a builder to compose and build the model.
     bool applyMaximumProgress = options.applyMaximumProgressAssumption && model.getModelType() == storm::jani::ModelType::MA;
-    CombinedEdgesSystemComposer<Type, ValueType> composer(model, actionInformation, variables, rewardVariables, applyMaximumProgress);
+    CombinedEdgesSystemComposer<Type, ValueType> composer(env, model, actionInformation, variables, rewardVariables, applyMaximumProgress);
     ComposerResult<Type, ValueType> system = composer.compose();
 
     // Postprocess the variables in place.
