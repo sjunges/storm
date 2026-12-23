@@ -100,6 +100,19 @@ TYPED_TEST(DdJaniModelBuilderTest, Dtmc) {
     EXPECT_EQ(2505ul, model->getNumberOfTransitions());
 }
 
+TYPED_TEST(DdJaniModelBuilderTest, DtmcOverlappingGuards) {
+    // Two edges are enabled in the initial state, so the builder has to normalize the transitions.
+    const storm::dd::DdType DdType = TestFixture::DdType;
+    storm::Environment env;
+    auto janiModel = this->getJaniModelFromPrism("/dtmc/overlapping_guards.pm");
+    storm::builder::DdJaniModelBuilder<DdType, double> builder;
+    std::shared_ptr<storm::models::symbolic::Model<DdType>> model = builder.build(env, janiModel);
+    EXPECT_EQ(3ul, model->getNumberOfStates());
+    EXPECT_EQ(4ul, model->getNumberOfTransitions());
+    storm::dd::Add<DdType, double> rowSums = model->getTransitionMatrix().sumAbstract(model->getColumnVariables());
+    EXPECT_TRUE(rowSums.equalModuloPrecision(model->getReachableStates().template toAdd<double>(), 1e-9, false));
+}
+
 TYPED_TEST(DdJaniModelBuilderTest, Ctmc) {
     const storm::dd::DdType DdType = TestFixture::DdType;
     storm::Environment env;
