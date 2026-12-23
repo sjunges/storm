@@ -138,7 +138,7 @@ class DdPrismModelBuilder {
 
     // This structure can store the decision diagrams representing a particular action.
     struct ActionDecisionDiagram {
-        ActionDecisionDiagram() : guardDd(), transitionsDd(), numberOfUsedNondeterminismVariables(0) {
+        ActionDecisionDiagram() : guardDd(), transitionsDd(), numberOfUsedNondeterminismVariables(0), rowSumsZeroOrOne(false) {
             // Intentionally left empty.
         }
 
@@ -148,7 +148,8 @@ class DdPrismModelBuilder {
             : guardDd(manager.getBddZero()),
               transitionsDd(manager.template getAddZero<ValueType>()),
               numberOfUsedNondeterminismVariables(numberOfUsedNondeterminismVariables),
-              assignedGlobalVariables(assignedGlobalVariables) {
+              assignedGlobalVariables(assignedGlobalVariables),
+              rowSumsZeroOrOne(true) {
             // Intentionally left empty.
         }
 
@@ -158,7 +159,8 @@ class DdPrismModelBuilder {
             : guardDd(guardDd),
               transitionsDd(transitionsDd),
               numberOfUsedNondeterminismVariables(numberOfUsedNondeterminismVariables),
-              assignedGlobalVariables(assignedGlobalVariables) {
+              assignedGlobalVariables(assignedGlobalVariables),
+              rowSumsZeroOrOne(false) {
             // Intentionally left empty.
         }
 
@@ -183,6 +185,11 @@ class DdPrismModelBuilder {
 
         // Keep track of the global variables that were written by this action.
         std::set<storm::expressions::Variable> assignedGlobalVariables;
+
+        // Whether the transitions are known to sum to zero or one in every state, and to zero in every state that does
+        // not satisfy the guard. The sum is over the column meta variables that the transitions contain. This is only
+        // established for DTMCs.
+        bool rowSumsZeroOrOne;
     };
 
     // This structure holds all decision diagrams related to a module.

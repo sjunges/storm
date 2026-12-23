@@ -276,7 +276,8 @@ class DdPrismModelBuilder<Type, ValueType>::GenerationInformation {
 template<storm::dd::DdType Type, typename ValueType>
 class ModuleComposer : public storm::prism::CompositionVisitor {
    public:
-    ModuleComposer(typename DdPrismModelBuilder<Type, ValueType>::GenerationInformation& generationInfo) : generationInfo(generationInfo) {
+    ModuleComposer(storm::Environment const& env, typename DdPrismModelBuilder<Type, ValueType>::GenerationInformation& generationInfo)
+        : env(env), generationInfo(generationInfo) {
         // Intentionally left empty.
     }
 
@@ -308,6 +309,15 @@ class ModuleComposer : public storm::prism::CompositionVisitor {
 
         typename DdPrismModelBuilder<Type, ValueType>::ModuleDecisionDiagram result = DdPrismModelBuilder<Type, ValueType>::createModuleDecisionDiagram(
             generationInfo, generationInfo.program.getModule(composition.getModuleName()), synchronizingActionToOffsetMap);
+
+        // For DTMCs, we check for each action of the module whether its transitions sum to zero or one in every state. If the composition preserves
+        // this, the transitions of the system do not have to be normalized.
+        if (generationInfo.program.getModelType() == storm::prism::Program::ModelType::DTMC) {
+            checkRowSums(result.independentAction);
+            for (auto& action : result.synchronizingActionToDecisionDiagramMap) {
+                checkRowSums(action.second);
+            }
+        }
 
         return result;
     }
@@ -453,6 +463,17 @@ class ModuleComposer : public storm::prism::CompositionVisitor {
 
    private:
     /*!
+     * Checks whether the transitions of the given action of a single module sum to zero or one in every state and stores the result in the action.
+     */
+    void checkRowSums(typename DdPrismModelBuilder<Type, ValueType>::ActionDecisionDiagram& action) const {
+        std::set<storm::expressions::Variable> columnMetaVariables;
+        std::set_intersection(action.transitionsDd.getContainedMetaVariables().begin(), action.transitionsDd.getContainedMetaVariables().end(),
+                              generationInfo.columnMetaVariables.begin(), generationInfo.columnMetaVariables.end(),
+                              std::inserter(columnMetaVariables, columnMetaVariables.begin()));
+        action.rowSumsZeroOrOne = storm::utility::dd::isZeroOrOne(action.transitionsDd.sumAbstract(columnMetaVariables), env.modelTolerance());
+    }
+
+    /*!
      * Hides the actions of the given module according to the given set. As a result, the module is modified in
      * place.
      */
@@ -586,6 +607,7 @@ class ModuleComposer : public storm::prism::CompositionVisitor {
         left.numberOfUsedNondeterminismVariables = std::max(left.numberOfUsedNondeterminismVariables, numberOfUsedNondeterminismVariables);
     }
 
+    storm::Environment const& env;
     typename DdPrismModelBuilder<Type, ValueType>::GenerationInformation& generationInfo;
 };
 
@@ -1016,8 +1038,14 @@ typename DdPrismModelBuilder<Type, ValueType>::ActionDecisionDiagram DdPrismMode
     std::set<storm::expressions::Variable> assignedGlobalVariables;
     std::set_union(action1.assignedGlobalVariables.begin(), action1.assignedGlobalVariables.end(), action2.assignedGlobalVariables.begin(),
                    action2.assignedGlobalVariables.end(), std::inserter(assignedGlobalVariables, assignedGlobalVariables.begin()));
-    return ActionDecisionDiagram(action1.guardDd && action2.guardDd, action1.transitionsDd * action2.transitionsDd, assignedGlobalVariables,
+    ActionDecisionDiagram result(action1.guardDd && action2.guardDd, action1.transitionsDd * action2.transitionsDd, assignedGlobalVariables,
                                  std::max(action1.numberOfUsedNondeterminismVariables, action2.numberOfUsedNondeterminismVariables));
+
+    // The two actions belong to different modules. Unless they assign the same global variable, their transitions are thus over different column
+    // variables and the row sums of the product are the products of the row sums.
+    result.rowSumsZeroOrOne = action1.rowSumsZeroOrOne && action2.rowSumsZeroOrOne &&
+                              assignedGlobalVariables.size() == action1.assignedGlobalVariables.size() + action2.assignedGlobalVariables.size();
+    return result;
 }
 
 template<storm::dd::DdType Type, typename ValueType>
@@ -1038,12 +1066,19 @@ typename DdPrismModelBuilder<Type, ValueType>::ActionDecisionDiagram DdPrismMode
     GenerationInformation const& generationInfo, ActionDecisionDiagram& action1, ActionDecisionDiagram& action2) {
     STORM_LOG_TRACE("Combining unsynchronized actions.");
 
+    // The row sums of the sum of the transitions are zero or one if this holds for both actions and the two actions are never enabled in the same
+    // state. We only establish this if the two actions assign the same global variables, so that their transitions are over the same column variables.
+    bool rowSumsZeroOrOne = action1.rowSumsZeroOrOne && action2.rowSumsZeroOrOne && action1.assignedGlobalVariables == action2.assignedGlobalVariables &&
+                            (action1.guardDd && action2.guardDd).isZero();
+
     // Make both action DDs write to the same global variables.
     std::set<storm::expressions::Variable> assignedGlobalVariables = equalizeAssignedGlobalVariables(generationInfo, action1, action2);
 
     if (generationInfo.program.getModelType() == storm::prism::Program::ModelType::DTMC ||
         generationInfo.program.getModelType() == storm::prism::Program::ModelType::CTMC) {
-        return ActionDecisionDiagram(action1.guardDd || action2.guardDd, action1.transitionsDd + action2.transitionsDd, assignedGlobalVariables, 0);
+        ActionDecisionDiagram result(action1.guardDd || action2.guardDd, action1.transitionsDd + action2.transitionsDd, assignedGlobalVariables, 0);
+        result.rowSumsZeroOrOne = rowSumsZeroOrOne;
+        return result;
     } else if (generationInfo.program.getModelType() == storm::prism::Program::ModelType::MDP) {
         if (action1.transitionsDd.isZero()) {
             return ActionDecisionDiagram(action2.guardDd, action2.transitionsDd, assignedGlobalVariables, action2.numberOfUsedNondeterminismVariables);
@@ -1231,7 +1266,7 @@ storm::dd::Add<Type, ValueType> DdPrismModelBuilder<Type, ValueType>::createSyst
 template<storm::dd::DdType Type, typename ValueType>
 typename DdPrismModelBuilder<Type, ValueType>::SystemResult DdPrismModelBuilder<Type, ValueType>::createSystemDecisionDiagram(
     storm::Environment const& env, GenerationInformation& generationInfo) {
-    ModuleComposer<Type, ValueType> composer(generationInfo);
+    ModuleComposer<Type, ValueType> composer(env, generationInfo);
     ModuleDecisionDiagram system =
         composer.compose(generationInfo.program.specifiesSystemComposition() ? generationInfo.program.getSystemCompositionConstruct().getSystemComposition()
                                                                              : *generationInfo.program.getDefaultSystemComposition());
@@ -1243,10 +1278,25 @@ typename DdPrismModelBuilder<Type, ValueType>::SystemResult DdPrismModelBuilder<
 
     // For DTMCs, we normalize each row to 1 (to account for non-determinism).
     if (generationInfo.program.getModelType() == storm::prism::Program::ModelType::DTMC) {
-        stateActionDd = result.sumAbstract(generationInfo.columnMetaVariables);
-        // If every row sums to zero or one already, the division does not change the transitions and we skip it, as it would traverse the whole DD.
-        if (!storm::utility::dd::isZeroOrOne(stateActionDd.get(), env.modelTolerance())) {
-            result = result / stateActionDd.get();
+        // The transitions of the system are the sum of the transitions of its actions. If the transitions of every action are known to sum to zero or
+        // one in every state and no two actions are enabled in the same state, every row sums to zero or one already.
+        bool rowSumsZeroOrOne = system.independentAction.rowSumsZeroOrOne;
+        storm::dd::Bdd<Type> enabledStates = system.independentAction.guardDd;
+        for (auto const& action : system.synchronizingActionToDecisionDiagramMap) {
+            rowSumsZeroOrOne = rowSumsZeroOrOne && action.second.rowSumsZeroOrOne && (enabledStates && action.second.guardDd).isZero();
+            enabledStates |= action.second.guardDd;
+        }
+
+        if (rowSumsZeroOrOne) {
+            // In this case, we neither compute the row sums nor normalize, as both would traverse the whole DD. Rewards are nonzero only in states
+            // in which some action is enabled, so scaling them with the row sums or with the enabled states is the same.
+            stateActionDd = enabledStates.template toAdd<ValueType>();
+        } else {
+            stateActionDd = result.sumAbstract(generationInfo.columnMetaVariables);
+            // If every row sums to zero or one already, the division does not change the transitions and we skip it, as it would traverse the whole DD.
+            if (!storm::utility::dd::isZeroOrOne(stateActionDd.get(), env.modelTolerance())) {
+                result = result / stateActionDd.get();
+            }
         }
     } else if (generationInfo.program.getModelType() == storm::prism::Program::ModelType::MDP) {
         // For MDPs, we need to throw away the nondeterminism variables from the generation information that
