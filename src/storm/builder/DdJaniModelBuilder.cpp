@@ -2509,9 +2509,9 @@ std::unordered_map<std::string, storm::models::symbolic::StandardRewardModel<Typ
     std::vector<storm::expressions::Variable> const& rewardVariables) {
     std::unordered_map<std::string, storm::models::symbolic::StandardRewardModel<Type, ValueType>> result;
 
-    // For CTMCs, we need to scale the state-action rewards with the total exit rates.
+    // For CTMCs, we need to scale the state-action rewards with the total exit rates. We only compute them if there are such rewards.
     boost::optional<storm::dd::Add<Type, ValueType>> exitRates;
-    if (modelType == storm::jani::ModelType::CTMC || modelType == storm::jani::ModelType::DTMC) {
+    if ((modelType == storm::jani::ModelType::CTMC || modelType == storm::jani::ModelType::DTMC) && !system.transientEdgeAssignments.empty()) {
         exitRates = transitionMatrix.sumAbstract(variables.columnMetaVariables);
     }
 
