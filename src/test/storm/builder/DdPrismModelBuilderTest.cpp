@@ -97,6 +97,36 @@ TYPED_TEST(DdPrismModelBuilderTest, DtmcOverlappingGuards) {
     EXPECT_TRUE(rowSums.equalModuloPrecision(model->getReachableStates().template toAdd<double>(), 1e-9, false));
 }
 
+TYPED_TEST(DdPrismModelBuilderTest, DtmcRowSums) {
+    // The builder only normalizes the rows of a DTMC if it cannot show that they sum to one already. It can show this for the last two of the
+    // following models.
+    const storm::dd::DdType DdType = TestFixture::DdType;
+    storm::Environment env;
+    auto build = [&env](std::string const& file) {
+        storm::languages::SymbolicModelDescription modelDescription = storm::parser::PrismParser::parse(STORM_TEST_RESOURCES_DIR "/dtmc/" + file);
+        storm::prism::Program program = modelDescription.preprocess().asPrismProgram();
+        return storm::builder::DdPrismModelBuilder<DdType>().build(env, program);
+    };
+    auto rowsSumToOne = [](std::shared_ptr<storm::models::symbolic::Model<DdType>> const& model) {
+        storm::dd::Add<DdType, double> rowSums = model->getTransitionMatrix().sumAbstract(model->getColumnVariables());
+        return rowSums.equalModuloPrecision(model->getReachableStates().template toAdd<double>(), 1e-9, false);
+    };
+
+    // The builder cannot show this for the following model, as only one of two combined actions assigns the global variable. We only check the row sums.
+    EXPECT_TRUE(rowsSumToOne(build("global_variable_unsynchronized.pm")));
+
+    std::vector<std::tuple<std::string, uint64_t, uint64_t>> models = {{"overlapping_modules.pm", 4, 5},         {"overlapping_actions.pm", 3, 4},
+                                                                       {"probabilities_not_one.pm", 5, 6},       {"update_out_of_range.pm", 4, 12},
+                                                                       {"renamed_and_hidden_actions.pm", 4, 6},  {"synchronized_modules.pm", 6, 18},
+                                                                       {"global_variable_synchronized.pm", 5, 8}};
+    for (auto const& [file, numberOfStates, numberOfTransitions] : models) {
+        std::shared_ptr<storm::models::symbolic::Model<DdType>> model = build(file);
+        EXPECT_EQ(numberOfStates, model->getNumberOfStates()) << file;
+        EXPECT_EQ(numberOfTransitions, model->getNumberOfTransitions()) << file;
+        EXPECT_TRUE(rowsSumToOne(model)) << file;
+    }
+}
+
 TYPED_TEST(DdPrismModelBuilderTest, Ctmc) {
     const storm::dd::DdType DdType = TestFixture::DdType;
     storm::Environment env;

@@ -113,6 +113,26 @@ TYPED_TEST(DdJaniModelBuilderTest, DtmcOverlappingGuards) {
     EXPECT_TRUE(rowSums.equalModuloPrecision(model->getReachableStates().template toAdd<double>(), 1e-9, false));
 }
 
+TYPED_TEST(DdJaniModelBuilderTest, DtmcRowSums) {
+    // The builder only normalizes the rows of a DTMC if it cannot show that they sum to one already. It can show this for the last three of the
+    // following models.
+    const storm::dd::DdType DdType = TestFixture::DdType;
+    storm::Environment env;
+    std::vector<std::tuple<std::string, uint64_t, uint64_t>> models = {{"overlapping_modules.pm", 4, 5},           {"overlapping_actions.pm", 3, 4},
+                                                                       {"probabilities_not_one.pm", 5, 6},         {"update_out_of_range.pm", 4, 12},
+                                                                       {"synchronized_modules.pm", 6, 18},         {"global_variable_synchronized.pm", 5, 8},
+                                                                       {"global_variable_unsynchronized.pm", 4, 5}};
+    for (auto const& [file, numberOfStates, numberOfTransitions] : models) {
+        auto janiModel = this->getJaniModelFromPrism("/dtmc/" + file);
+        storm::builder::DdJaniModelBuilder<DdType, double> builder;
+        std::shared_ptr<storm::models::symbolic::Model<DdType>> model = builder.build(env, janiModel);
+        EXPECT_EQ(numberOfStates, model->getNumberOfStates()) << file;
+        EXPECT_EQ(numberOfTransitions, model->getNumberOfTransitions()) << file;
+        storm::dd::Add<DdType, double> rowSums = model->getTransitionMatrix().sumAbstract(model->getColumnVariables());
+        EXPECT_TRUE(rowSums.equalModuloPrecision(model->getReachableStates().template toAdd<double>(), 1e-9, false)) << file;
+    }
+}
+
 TYPED_TEST(DdJaniModelBuilderTest, Ctmc) {
     const storm::dd::DdType DdType = TestFixture::DdType;
     storm::Environment env;
